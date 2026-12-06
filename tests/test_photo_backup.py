@@ -44,6 +44,48 @@ class BackupTests(unittest.TestCase):
         photo_backup.backup_card(self.card, self.destination, self.mount)
         self.assertEqual(len(list((self.destination / "DCIM").iterdir())), 2)
 
+    def test_existing_backups_are_hashed_once_and_then_indexed(self):
+        (self.card / "a.jpg").write_bytes(b"aaaa")
+        photo_backup.backup_card(self.card, self.destination, self.mount)
+        (self.destination / photo_backup.INDEX_NAME).unlink()
+        real_digest = photo_backup.digest
+        with mock.patch("photo_backup.digest", side_effect=real_digest) as spy:
+            photo_backup.backup_card(self.card, self.destination, self.mount)
+            self.assertEqual(spy.call_count, 2)  # rebuilt index + duplicate check
+        with mock.patch("photo_backup.digest", side_effect=real_digest) as spy:
+            photo_backup.backup_card(self.card, self.destination, self.mount)
+            self.assertEqual(spy.call_count, 1)  # index reused; only duplicate check
+        self.assertEqual(len(list((self.destination / "DCIM").iterdir())), 1)
+
+    def test_new_files_are_hashed_while_copying_not_read_twice(self):
+        (self.card / "new.jpg").write_bytes(b"brand new content")
+        photo_backup.backup_card(self.card, self.destination, self.mount)
+        (self.card / "another.jpg").write_bytes(b"different length content!")
+        with mock.patch("photo_backup.digest", side_effect=photo_backup.digest) as spy:
+            photo_backup.backup_card(self.card, self.destination, self.mount)
+            checked = [call.args[0] for call in spy.call_args_list]
+        self.assertNotIn(self.card / "another.jpg", checked)
+        self.assertEqual(len(list((self.destination / "DCIM").iterdir())), 2)
+
+    def test_changed_backup_file_is_rehashed(self):
+        (self.card / "a.jpg").write_bytes(b"original")
+        photo_backup.backup_card(self.card, self.destination, self.mount)
+        copied = self.destination / "DCIM" / "a.jpg"
+        copied.write_bytes(b"tampered contents")
+        (self.card / "b.jpg").write_bytes(b"original")
+        # The damaged copy no longer matches, so the card file is backed up again.
+        photo_backup.backup_card(self.card, self.destination, self.mount)
+        self.assertEqual(sorted(p.read_bytes() for p in (self.destination / "DCIM").iterdir()),
+                         [b"original", b"tampered contents"])
+
+    def test_corrupt_index_is_ignored(self):
+        (self.card / "a.jpg").write_bytes(b"aaaa")
+        photo_backup.backup_card(self.card, self.destination, self.mount)
+        (self.destination / photo_backup.INDEX_NAME).write_text("{not json")
+        with self.assertLogs("photo-backup", level="WARNING"):
+            photo_backup.backup_card(self.card, self.destination, self.mount)
+        self.assertEqual(len(list((self.destination / "DCIM").iterdir())), 1)
+
     def test_interrupted_copy_is_removed_and_retry_resumes(self):
         (self.card / "one.jpg").write_bytes(b"one")
         (self.card / "two.jpg").write_bytes(b"two")

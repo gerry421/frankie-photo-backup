@@ -3,6 +3,7 @@
 
 import argparse
 import hashlib
+import json
 import logging
 import os
 from pathlib import Path
@@ -18,6 +19,8 @@ import time
 
 LOG = logging.getLogger("photo-backup")
 TEMP_PREFIX = ".photo-backup-"
+INDEX_NAME = ".photo-backup-index.json"
+INDEX_VERSION = 1
 CHUNK_SIZE = 1024 * 1024
 
 
@@ -184,6 +187,71 @@ def safe_directory(root, relative):
     return directory
 
 
+class HashingReader:
+    """File wrapper that hashes data as it is read, so a copy needs one pass."""
+
+    def __init__(self, file, hasher):
+        self._file = file
+        self._hasher = hasher
+
+    def read(self, size=-1):
+        chunk = self._file.read(size)
+        self._hasher.update(chunk)
+        return chunk
+
+
+def load_index(path):
+    """Load the saved checksum index; any problem just means files get re-hashed."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if data["version"] != INDEX_VERSION:
+            raise ValueError("unsupported index version")
+        return {
+            name: entry for name, entry in data["files"].items()
+            if isinstance(entry.get("sha256"), str)
+            and isinstance(entry.get("size"), int)
+            and isinstance(entry.get("mtime_ns"), int)
+        }
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        LOG.warning("Ignoring unreadable index %s: %s", path, error)
+        return {}
+
+
+def save_index(path, files, partial_root):
+    fd, temporary = tempfile.mkstemp(prefix=TEMP_PREFIX, dir=partial_root)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as output:
+            json.dump({"version": INDEX_VERSION, "files": files}, output, sort_keys=True)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def scan_destination(backup_root, index):
+    """Return {relative path: entry} for the backup tree.
+
+    Files whose size and modification time match the saved index reuse their
+    stored checksum; only new or changed files are read and hashed.
+    """
+    files = {}
+    hashed = 0
+    for path in walk_files(backup_root):
+        info = path.stat()
+        name = path.relative_to(backup_root).as_posix()
+        entry = index.get(name)
+        if not entry or (entry["size"], entry["mtime_ns"]) != (info.st_size, info.st_mtime_ns):
+            entry = {"sha256": digest(path), "size": info.st_size, "mtime_ns": info.st_mtime_ns}
+            hashed += 1
+        files[name] = entry
+    LOG.info("Indexed %d existing backup files (%d needed hashing)", len(files), hashed)
+    return files
+
+
 def backup_card(card, destination, mount):
     check_destination(destination, mount)
     backup_root = safe_directory(destination, Path("DCIM"))
@@ -191,39 +259,63 @@ def backup_card(card, destination, mount):
     for path in partial_root.iterdir():
         if path.name.startswith(TEMP_PREFIX) and not path.is_dir():
             path.unlink()
-    known = {digest(path) for path in walk_files(backup_root)}
+    index_path = destination / INDEX_NAME
+    LOG.info("Checking existing backups on the share")
+    saved = load_index(index_path)
+    files = scan_destination(backup_root, saved)
+    if files != saved:
+        save_index(index_path, files, partial_root)
+    known = {entry["sha256"] for entry in files.values()}
+    sizes = {entry["size"] for entry in files.values()}
+
     for source in walk_files(card):
         check_destination(destination, mount)
         before = source.stat()
-        checksum = digest(source)
-        after = source.stat()
-        if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
-            raise RuntimeError(f"source changed while reading: {source}")
-        if checksum in known:
-            LOG.info("Already backed up: %s", source)
-            continue
+        checksum = None
+        if before.st_size in sizes:
+            # Only a file whose size matches something already backed up can be a
+            # duplicate; anything else is new and is hashed while it is copied.
+            checksum = digest(source)
+            after = source.stat()
+            if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+                raise RuntimeError(f"source changed while reading: {source}")
+            if checksum in known:
+                LOG.info("Already backed up: %s", source)
+                continue
 
         relative = source.relative_to(card)
         directory = safe_directory(destination, Path("DCIM") / relative.parent)
-        target = directory / relative.name
-        if target.exists() or target.is_symlink():
-            target = directory / f"{source.stem}-{checksum}{source.suffix}"
-            number = 1
-            while target.exists() or target.is_symlink():
-                target = directory / f"{source.stem}-{checksum}-{number}{source.suffix}"
-                number += 1
-
+        hasher = hashlib.sha256()
         fd, temporary = tempfile.mkstemp(prefix=TEMP_PREFIX, dir=partial_root)
         try:
+            LOG.info("Copying %s", source)
             with os.fdopen(fd, "wb") as output, source.open("rb") as input_file:
-                shutil.copyfileobj(input_file, output, CHUNK_SIZE)
+                reader = input_file if checksum else HashingReader(input_file, hasher)
+                shutil.copyfileobj(reader, output, CHUNK_SIZE)
                 output.flush()
                 os.fsync(output.fileno())
+            after = source.stat()
+            if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+                raise RuntimeError(f"source changed while reading: {source}")
+            checksum = checksum or hasher.hexdigest()
             if digest(Path(temporary)) != checksum:
                 raise RuntimeError(f"copy verification failed: {source}")
+
+            target = directory / relative.name
+            if target.exists() or target.is_symlink():
+                target = directory / f"{source.stem}-{checksum}{source.suffix}"
+                number = 1
+                while target.exists() or target.is_symlink():
+                    target = directory / f"{source.stem}-{checksum}-{number}{source.suffix}"
+                    number += 1
             check_destination(destination, mount)
             os.replace(temporary, target)
+            info = target.stat()
+            files[target.relative_to(backup_root).as_posix()] = {
+                "sha256": checksum, "size": info.st_size, "mtime_ns": info.st_mtime_ns}
             known.add(checksum)
+            sizes.add(info.st_size)
+            save_index(index_path, files, partial_root)
             LOG.info("Backed up %s to %s", source, target)
         finally:
             if os.path.exists(temporary):
