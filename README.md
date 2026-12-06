@@ -184,6 +184,13 @@ files beneath it to `BACKUP_DESTINATION/DCIM`, preserving subdirectories.
 Symbolic links are not followed. It never deletes or changes card files.
 
 Duplicates are detected by SHA-256 content across the backup's `DCIM` tree.
+To avoid re-reading the whole backup over the network on every run, checksums
+of existing backup files are cached in `BACKUP_DESTINATION/.photo-backup-index.json`,
+keyed by size and modification time. Only new or changed backup files are
+re-hashed. A card file is read for a duplicate check only when its size matches
+a file already backed up; otherwise it is hashed while it is copied, so each new
+file is read from the card once. The index is a cache: if it is missing or
+unreadable it is rebuilt (slowly, once) and nothing is lost.
 When different files have the same relative name, both are retained, with a
 checksum added to the new name. Copies are verified before being published.
 If a card or share becomes unavailable, completed files remain in place and
