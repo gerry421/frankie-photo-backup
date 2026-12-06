@@ -1,6 +1,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from subprocess import CompletedProcess, TimeoutExpired
 from unittest import mock
 
 import photo_backup
@@ -91,7 +92,74 @@ class BackupTests(unittest.TestCase):
         self.assertEqual(photo_backup.main(["--env", str(config), "--once"]), 0)
         self.assertEqual((self.destination / "DCIM" / "image.jpg").read_bytes(), b"photo")
         self.mounts.pop()
-        self.assertEqual(photo_backup.main(["--env", str(config), "--once"]), 1)
+        with mock.patch("photo_backup.subprocess.run",
+                        return_value=CompletedProcess([], 1, "", "permission denied")):
+            self.assertEqual(photo_backup.main(["--env", str(config), "--once"]), 1)
+
+    def test_setup_creates_config_and_preserves_partial_settings(self):
+        config = self.root / "config.env"
+        config.write_text(f'# existing settings\nBACKUP_MOUNT={self.mount}\n'
+                          'BACKUP_DESTINATION=\nPOLL_INTERVAL=3')
+        destination = self.mount / "photo backups"
+        with mock.patch("photo_backup.sys.stdin.isatty", return_value=True), \
+             mock.patch("builtins.input", return_value=str(destination)):
+            parsed = photo_backup.setup_config(config)
+        self.assertEqual(parsed[:2], (destination, self.mount))
+        self.assertEqual(parsed[3], 3)
+        self.assertIn("# existing settings", config.read_text())
+        self.assertEqual(photo_backup.load_config(config), parsed)
+
+        config.unlink()
+        with mock.patch("photo_backup.sys.stdin.isatty", return_value=True), \
+             mock.patch("builtins.input", side_effect=[str(self.mount), str(destination)]):
+            self.assertEqual(photo_backup.setup_config(config)[:2], (destination, self.mount))
+        self.assertEqual(photo_backup.load_config(config)[:2], (destination, self.mount))
+
+    def test_setup_requires_terminal_and_does_not_save_invalid_values(self):
+        config = self.root / "config.env"
+        with mock.patch("photo_backup.sys.stdin.isatty", return_value=False):
+            with self.assertRaisesRegex(ValueError, "run interactively"):
+                photo_backup.setup_config(config)
+        self.assertFalse(config.exists())
+        with mock.patch("photo_backup.sys.stdin.isatty", return_value=True), \
+             mock.patch("builtins.input", side_effect=[str(self.mount), str(self.root / "outside")]):
+            with self.assertRaisesRegex(ValueError, "inside"):
+                photo_backup.setup_config(config)
+        self.assertFalse(config.exists())
+
+    def test_mount_is_attempted_and_verified(self):
+        self.mounts.pop()
+
+        def mount_share(*args, **kwargs):
+            self.mounts.append(("2", self.mount))
+            return CompletedProcess(args[0], 0, "", "")
+
+        with mock.patch("photo_backup.subprocess.run", side_effect=mount_share) as run:
+            photo_backup.ensure_destination(self.destination, self.mount)
+        self.assertEqual(run.call_args.args[0], ["mount", "--", str(self.mount)])
+        with mock.patch("photo_backup.subprocess.run") as run:
+            photo_backup.ensure_destination(self.destination, self.mount)
+            run.assert_not_called()
+
+        self.mounts.pop()
+        with mock.patch("photo_backup.subprocess.run",
+                        return_value=CompletedProcess([], 0, "", "")):
+            with self.assertRaisesRegex(RuntimeError, "not mounted"):
+                photo_backup.ensure_destination(self.destination, self.mount)
+
+    def test_mount_failures_are_reported_without_cards(self):
+        config = self.root / "config.env"
+        config.write_text(f"BACKUP_MOUNT={self.mount}\nBACKUP_DESTINATION={self.destination}\n")
+        self.mounts = []
+        with mock.patch("photo_backup.subprocess.run",
+                        return_value=CompletedProcess([], 1, "", "permission denied")), \
+             self.assertLogs("photo-backup", level="ERROR") as logs:
+            self.assertEqual(photo_backup.main(["--env", str(config), "--once"]), 1)
+        self.assertIn("permission denied", "\n".join(logs.output))
+        with mock.patch("photo_backup.subprocess.run",
+                        side_effect=TimeoutExpired("mount", 30)):
+            with self.assertRaisesRegex(RuntimeError, "could not mount"):
+                photo_backup.ensure_destination(self.destination, self.mount)
 
 
 if __name__ == "__main__":

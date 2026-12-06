@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Back up mounted camera cards to an already-mounted network share."""
+"""Back up mounted camera cards to a network share."""
 
 import argparse
 import hashlib
@@ -10,6 +10,7 @@ import re
 import shlex
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -20,7 +21,7 @@ TEMP_PREFIX = ".photo-backup-"
 CHUNK_SIZE = 1024 * 1024
 
 
-def load_config(path):
+def read_config(path):
     values = {}
     with open(path, encoding="utf-8") as file:
         for number, line in enumerate(file, 1):
@@ -31,10 +32,14 @@ def load_config(path):
             if not separator or not re.fullmatch(r"[A-Z_][A-Z_0-9]*", key.strip()):
                 raise ValueError(f"{path}:{number}: expected KEY=value")
             parts = shlex.split(value, comments=True)
-            if len(parts) != 1:
+            if len(parts) > 1:
                 raise ValueError(f"{path}:{number}: expected a single value")
-            values[key.strip()] = parts[0]
+            values[key.strip()] = parts[0] if parts else ""
 
+    return values
+
+
+def parse_config(values):
     try:
         if not values["BACKUP_DESTINATION"] or not values["BACKUP_MOUNT"]:
             raise ValueError("BACKUP_DESTINATION and BACKUP_MOUNT must not be empty")
@@ -50,6 +55,53 @@ def load_config(path):
     if mount == Path("/") or not destination.is_relative_to(mount):
         raise ValueError("BACKUP_DESTINATION must be inside a non-root BACKUP_MOUNT")
     return destination, mount, roots, interval
+
+
+def load_config(path):
+    return parse_config(read_config(path))
+
+
+def setup_config(path):
+    path = Path(path)
+    try:
+        values = read_config(path)
+    except FileNotFoundError:
+        values = {}
+
+    missing = [key for key in ("BACKUP_MOUNT", "BACKUP_DESTINATION")
+               if not values.get(key)]
+    if not missing:
+        return parse_config(values)
+    if not sys.stdin.isatty():
+        raise ValueError(
+            f"missing configuration: {', '.join(missing)}; "
+            f"run interactively to set up {path}, or create the configuration file"
+        )
+
+    prompts = {
+        "BACKUP_MOUNT": "Backup share mountpoint",
+        "BACKUP_DESTINATION": "Backup directory on the share",
+    }
+    new_values = {}
+    for key in missing:
+        try:
+            value = input(f"{prompts[key]}: ").strip()
+        except EOFError as error:
+            raise ValueError("setup cancelled: input ended") from error
+        if not value:
+            raise ValueError(f"{key} must not be empty")
+        new_values[key] = value
+    values.update(new_values)
+    config = parse_config(values)
+
+    existing = path.read_text(encoding="utf-8") if path.exists() else ""
+    with path.open("a", encoding="utf-8") as file:
+        if existing and not existing.endswith("\n"):
+            file.write("\n")
+        for key, value in new_values.items():
+            file.write(f"{key}={shlex.quote(value)}\n")
+    LOG.info("Saved configuration to %s", path)
+    return config
 
 
 def mounts():
@@ -68,6 +120,25 @@ def check_destination(destination, mount):
         raise RuntimeError(f"backup mount is not mounted: {mount}")
     if not destination.is_dir() or not destination.resolve().is_relative_to(mount):
         raise RuntimeError(f"backup destination is unavailable: {destination}")
+
+
+def ensure_destination(destination, mount):
+    if not any(path == mount for _, path in mounts()):
+        LOG.info("Backup mount %s is not mounted; attempting to mount it", mount)
+        try:
+            result = subprocess.run(
+                ["mount", "--", str(mount)], stdin=subprocess.DEVNULL,
+                capture_output=True, text=True, check=False, timeout=30
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise RuntimeError(f"could not mount backup share {mount}: {error}") from error
+        if result.returncode:
+            detail = result.stderr.strip() or result.stdout.strip() or f"exit status {result.returncode}"
+            raise RuntimeError(f"could not mount backup share {mount}: {detail}")
+        if not any(path == mount for _, path in mounts()):
+            raise RuntimeError(f"mount command succeeded but backup mount is not mounted: {mount}")
+        LOG.info("Mounted backup share: %s", mount)
+    check_destination(destination, mount)
 
 
 def camera_cards(roots, backup_mount):
@@ -166,7 +237,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:
-        destination, mount, roots, interval = load_config(args.env)
+        destination, mount, roots, interval = setup_config(args.env)
     except (OSError, ValueError) as error:
         LOG.error("Configuration error: %s", error)
         return 1
@@ -177,6 +248,7 @@ def main(argv=None):
         try:
             cards = list(camera_cards(roots, mount))
             completed.intersection_update(key for key, _ in cards)
+            ensure_destination(destination, mount)
             for key, card in cards:
                 if key in completed:
                     continue
@@ -187,9 +259,9 @@ def main(argv=None):
                 except (OSError, RuntimeError) as error:
                     failed = True
                     LOG.error("Backup failed for %s; will retry: %s", card, error)
-        except OSError as error:
+        except (OSError, RuntimeError) as error:
             failed = True
-            LOG.error("Card detection failed: %s", error)
+            LOG.error("Backup unavailable; will retry: %s", error)
         if args.once:
             return 1 if failed else 0
         time.sleep(interval)
